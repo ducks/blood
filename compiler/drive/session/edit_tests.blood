@@ -1592,3 +1592,53 @@ test "checkout_edit updates const and struct forms in place without full restage
         }
     }
 }
+
+test "checkout_edit admits public unit variant permutations but restages changed names" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "qv2-enum-permutation")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        for sub in ["std", "probe"] { std.os.mkdir_all("$root/$sub")? }
+        qv2e_write("$root/workspace.blood", "Workspace { members: [\"std\", \"probe\"] }\n")?
+        qv2e_write("$root/std/package.blood", "Package { name: \"std\", trust: .Std }\n")?
+        qv2e_write("$root/std/empty.blood", "namespace std\n")?
+        qv2e_write("$root/probe/package.blood", "Package { name: \"probe\" }\n")?
+        let defs = "$root/probe/color.blood"
+        qv2e_write(defs, "namespace probe\npub enum Color { Red, Blue }\n")?
+        let reader = "namespace probe\npub fn read(c: Color) -> u64 { match c {\n.Red => 1\n.Blue => 2\n} }\n"
+        qv2e_write("$root/probe/read.blood", reader)?
+        let db = "$dir/db"
+        let inv = qv2e_check_inv(db)
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 71, b: 72, c: 73, d: 74 }, "")?
+        let lib = QueryStd {}
+        let off = blood.drive_core.RunProfile.off()
+        let warm = blood.drive_core.env_text("BLOOD_QUERY_V2_COLD") != "1"
+        let full = blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()
+        assert qv2_run(inv, root, mut lib, id, mut off)?.code == 0
+        let before = blood.store_v2.recover_tip(k2_store_dir(db))?.current()
+        qv2e_write(defs, "namespace probe\npub enum Color { Blue, Red }\n")?
+        let permutation = qv2_test_profile()
+        assert qv2_run(inv, root, mut lib, id, mut permutation)?.code == 0
+        if warm { assert permutation.stats[full].calls == 0 }
+        assert qv2_run(qv2e_check_inv("$dir/reordered"), root, mut lib, id, mut off)?.code == 0
+        assert_accepted_key_eq(db, "$dir/reordered")?
+        let reordered = blood.store_v2.recover_tip(k2_store_dir(db))?.current()
+        let clean_order = blood.store_v2.recover_tip(k2_store_dir("$dir/reordered"))?.current()
+        assert before.image != reordered.image
+        assert reordered.image == clean_order.image && reordered.indexes == clean_order.indexes
+        qv2e_write(defs, "namespace probe\npub enum Color { Blue, Green }\n")?
+        let rename = qv2_test_profile()
+        let rejected = qv2_run(inv, root, mut lib, id, mut rename)?
+        let cold_rename = qv2_run(qv2e_check_inv("$dir/renamed"), root, mut lib, id, mut off)?
+        assert rejected.code != 0 && rejected.code == cold_rename.code
+        assert rejected.text == cold_rename.text && rejected.text.contains("Red")
+        if warm { assert rename.stats[full].calls == 1 }
+        qv2e_write(defs, "namespace probe\npub enum Color { Red, Blue, Green }\n")?
+        let variants = qv2_test_profile()
+        let edited = qv2_run(inv, root, mut lib, id, mut variants)?
+        let clean = qv2_run(qv2e_check_inv("$dir/invalid"), root, mut lib, id, mut off)?
+        assert edited.code != 0 && edited.code == clean.code
+        assert edited.text == clean.text && edited.text.contains("Green")
+        if warm { assert variants.stats[full].calls == 1 }
+    }
+}
